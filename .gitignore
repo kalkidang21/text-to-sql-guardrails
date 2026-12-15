@@ -1,0 +1,12 @@
+# Python cache & virtual environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Secrets & API keys (never commit these!)
+.env
+
+# Generated local database & runtime audit logs
+data/*.db
+audit_log.jsonl
