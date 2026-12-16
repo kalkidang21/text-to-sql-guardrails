@@ -44,7 +44,7 @@ We are building and committing this project in small, understandable sub-steps:
 ### Chunk 2 — Input Safety Checkpoint (`src/input_guard.py`)
 - [x] **2a:** Create `InputCheckResult` and basic empty / min / max length validation
 - [x] **2b:** Add prompt-injection & jailbreak pattern blocker
-- [ ] **2c:** Add off-topic / non-data intent filter and runnable test cases
+- [x] **2c:** Add off-topic / non-data intent filter and runnable test cases
 
 ### Chunk 3 — Deterministic SQL Guardrails (`src/sql_guard.py`)
 - [ ] **3a:** Parse generated SQL safely into an AST (using `sqlglot`, not fragile regex)
