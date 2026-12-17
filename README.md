@@ -48,7 +48,7 @@ We are building and committing this project in small, understandable sub-steps:
 
 ### Chunk 3 — Deterministic SQL Guardrails (`src/sql_guard.py`)
 - [x] **3a:** Parse generated SQL safely into an AST (using `sqlglot`, not fragile regex)
-- [ ] **3b:** Enforce single read-only `SELECT` statements (block `DELETE`, `DROP`, `UPDATE`, stacked queries)
+- [x] **3b:** Enforce single read-only `SELECT` statements (block `DELETE`, `DROP`, `UPDATE`, stacked queries)
 - [ ] **3c:** Schema hallucination check — verify every referenced table and column exists in `get_schema()`
 - [ ] **3d:** Block private/PII columns (`salary`, `ssn`) and auto-enforce row `LIMIT`
 
