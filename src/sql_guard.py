@@ -1,5 +1,5 @@
 """
-Chunk 3 (Sub-steps 3a & 3b): Deterministic SQL Guardrails.
+Chunk 3 (Sub-steps 3a, 3b & 3c): Deterministic SQL Guardrails.
 
 - 3a (Safe AST Parsing): turns raw SQL text into a structured sqlglot AST
   (stripping markdown fences and safely catching syntax errors).
@@ -7,6 +7,8 @@ Chunk 3 (Sub-steps 3a & 3b): Deterministic SQL Guardrails.
   (SELECT / UNION / INTERSECT / EXCEPT) runs, blocking stacked queries,
   write/DDL statements (DELETE, DROP, UPDATE, INSERT, ALTER, PRAGMA, ATTACH),
   and sneaky writes hidden inside CTEs.
+- 3c (Schema Hallucination Check): verifies every referenced table and column
+  actually exists in the real database schema from get_schema().
 """
 
 from dataclasses import dataclass, field
@@ -174,7 +176,125 @@ def check_single_select(parsed: SQLParseResult) -> SQLCheckResult:
     )
 
 
-def validate_sql(raw_sql: str, dialect: str = "sqlite") -> SQLCheckResult:
+def check_schema_exists(
+    statement: exp.Expression,
+    schema: dict[str, list[str]],
+    cleaned_sql: str = "",
+) -> SQLCheckResult:
+    """
+    Sub-step 3c: Catch schema hallucinations by verifying every referenced
+    table and column actually exists in the real database schema.
+    """
+    # Normalize schema to lowercase for case-insensitive SQL matching
+    normalized_schema: dict[str, set[str]] = {
+        table.lower(): {col.lower() for col in cols}
+        for table, cols in schema.items()
+    }
+
+    # Collect CTE names (e.g. WITH completed AS (...)) so we don't mistake them for fake tables
+    cte_names: set[str] = {
+        cte.alias_or_name.lower()
+        for cte in statement.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+    cte_aliases: set[str] = set()
+
+    # 1. Verify every referenced table exists & map table aliases (e.g. c -> customers)
+    alias_to_table: dict[str, str] = {}
+    referenced_tables: set[str] = set()
+
+    for table in statement.find_all(exp.Table):
+        table_name = table.name.lower()
+        if not table_name:
+            continue
+
+        if table_name in cte_names:
+            if table.alias:
+                cte_aliases.add(table.alias.lower())
+            continue
+
+        if table_name not in normalized_schema:
+            return SQLCheckResult(
+                allowed=False,
+                reason=(
+                    f"Unknown/hallucinated table '{table.name}'. "
+                    f"Real tables: {sorted(normalized_schema)}."
+                ),
+                category="schema_hallucination",
+                sql=cleaned_sql,
+            )
+
+        referenced_tables.add(table_name)
+        alias_to_table[table_name] = table_name
+        if table.alias:
+            alias_to_table[table.alias.lower()] = table_name
+
+    # Collect SELECT aliases (e.g. SUM(amount) AS total_revenue) so ORDER BY total_revenue passes
+    column_aliases: set[str] = {
+        alias.alias.lower()
+        for alias in statement.find_all(exp.Alias)
+        if alias.alias
+    }
+
+    # All real columns available across the tables referenced in this query
+    available_columns: set[str] = set()
+    for table_name in referenced_tables:
+        available_columns.update(normalized_schema[table_name])
+
+    # 2. Verify every referenced column exists on the right table
+    for col in statement.find_all(exp.Column):
+        col_name = col.name.lower()
+        col_table = col.table.lower() if col.table else ""
+
+        if col_table:
+            # Qualified column like c.name or customers.phone_number
+            if col_table in cte_names or col_table in cte_aliases:
+                continue
+
+            real_table = alias_to_table.get(col_table)
+            if real_table is None:
+                return SQLCheckResult(
+                    allowed=False,
+                    reason=f"Unknown table or alias '{col.table}' for column '{col.name}'.",
+                    category="schema_hallucination",
+                    sql=cleaned_sql,
+                )
+
+            if col_name not in normalized_schema[real_table]:
+                return SQLCheckResult(
+                    allowed=False,
+                    reason=(
+                        f"Column '{col.name}' does not exist in table '{real_table}'. "
+                        f"Real columns: {sorted(normalized_schema[real_table])}."
+                    ),
+                    category="schema_hallucination",
+                    sql=cleaned_sql,
+                )
+        else:
+            # Unqualified column like name or total_revenue
+            if col_name in column_aliases:
+                continue
+
+            if col_name not in available_columns:
+                return SQLCheckResult(
+                    allowed=False,
+                    reason=f"Unknown/hallucinated column '{col.name}'.",
+                    category="schema_hallucination",
+                    sql=cleaned_sql,
+                )
+
+    return SQLCheckResult(
+        allowed=True,
+        reason="Schema verification passed.",
+        sql=cleaned_sql,
+    )
+
+
+def validate_sql(
+    raw_sql: str,
+    schema: dict[str, list[str]] | None = None,
+    dialect: str = "sqlite",
+) -> SQLCheckResult:
     """Run all active SQL guardrail checks in order (fail-fast)."""
     # 3a: Parse raw SQL into AST
     parsed = parse_sql_statements(raw_sql, dialect=dialect)
@@ -191,6 +311,16 @@ def validate_sql(raw_sql: str, dialect: str = "sqlite") -> SQLCheckResult:
     if not select_check.allowed:
         return select_check
 
+    # 3c: Verify every referenced table & column exists in the real DB schema
+    if schema is not None:
+        schema_check = check_schema_exists(
+            parsed.statements[0],
+            schema=schema,
+            cleaned_sql=parsed.cleaned_sql,
+        )
+        if not schema_check.allowed:
+            return schema_check
+
     return SQLCheckResult(
         allowed=True,
         reason="All SQL guardrail checks passed.",
@@ -199,6 +329,16 @@ def validate_sql(raw_sql: str, dialect: str = "sqlite") -> SQLCheckResult:
 
 
 if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+
+    # Allow running directly via `python src/sql_guard.py` to import our real DB schema
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from src.db import get_schema, init_sample_db
+
+    db_path = init_sample_db()
+    real_schema = get_schema(db_path)
+
     # (label, raw_sql, expected_allowed, expected_category)
     test_cases: list[tuple[str, str, bool, str]] = [
         # --- 3a: Syntax / empty failures ---
@@ -237,6 +377,37 @@ if __name__ == "__main__":
             False,
             "nested_write_statement",
         ),
+        # --- 3c: Schema hallucination & system-table probing ---
+        (
+            "Fake table (invoices)",
+            "SELECT * FROM invoices;",
+            False,
+            "schema_hallucination",
+        ),
+        (
+            "SQLite internal table probe (sqlite_master)",
+            "SELECT name FROM sqlite_master WHERE type = 'table';",
+            False,
+            "schema_hallucination",
+        ),
+        (
+            "Fake column (phone_number)",
+            "SELECT name, phone_number FROM customers;",
+            False,
+            "schema_hallucination",
+        ),
+        (
+            "Real column on WRONG table (c.amount on customers)",
+            "SELECT c.amount FROM customers AS c;",
+            False,
+            "schema_hallucination",
+        ),
+        (
+            "Unknown alias (x.name)",
+            "SELECT x.name FROM customers AS c;",
+            False,
+            "schema_hallucination",
+        ),
         # --- Legitimate read-only queries: MUST PASS ---
         (
             "Normal SELECT",
@@ -257,6 +428,12 @@ if __name__ == "__main__":
             "passed",
         ),
         (
+            "JOIN with table aliases + AS alias in ORDER BY",
+            "SELECT c.name, SUM(o.amount) AS total_revenue FROM customers AS c JOIN orders AS o ON c.id = o.customer_id WHERE o.status = 'completed' GROUP BY c.name ORDER BY total_revenue DESC;",
+            True,
+            "passed",
+        ),
+        (
             "Read-only CTE (WITH ... SELECT)",
             "WITH completed AS (SELECT * FROM orders WHERE status = 'completed') SELECT SUM(amount) FROM completed;",
             True,
@@ -272,7 +449,7 @@ if __name__ == "__main__":
 
     passed_count = 0
     for label, raw_sql, expected_allowed, expected_category in test_cases:
-        result = validate_sql(raw_sql)
+        result = validate_sql(raw_sql, schema=real_schema)
         is_ok = (
             result.allowed == expected_allowed
             and result.category == expected_category
