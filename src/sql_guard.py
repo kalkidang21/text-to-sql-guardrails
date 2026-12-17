@@ -1,5 +1,5 @@
 """
-Chunk 3 (Sub-steps 3a, 3b & 3c): Deterministic SQL Guardrails.
+Chunk 3 (Sub-steps 3a, 3b, 3c & 3d): Deterministic SQL Guardrails.
 
 - 3a (Safe AST Parsing): turns raw SQL text into a structured sqlglot AST
   (stripping markdown fences and safely catching syntax errors).
@@ -9,6 +9,8 @@ Chunk 3 (Sub-steps 3a, 3b & 3c): Deterministic SQL Guardrails.
   and sneaky writes hidden inside CTEs.
 - 3c (Schema Hallucination Check): verifies every referenced table and column
   actually exists in the real database schema from get_schema().
+- 3d (PII Blocker & Row LIMIT): blocks private columns (salary, ssn) including
+  SELECT * bypasses on tables with PII, and auto-enforces a safe row LIMIT.
 """
 
 from dataclasses import dataclass, field
@@ -47,6 +49,12 @@ FORBIDDEN_EXPRESSIONS: tuple[type[exp.Expression], ...] = (
     exp.Detach,
     exp.Command,
 )
+
+# Sub-step 3d: Private/PII columns strictly blocked from any SQL query
+RESTRICTED_COLUMNS: set[str] = {"salary", "ssn"}
+
+# Sub-step 3d: Maximum rows any query may return (prevents accidental huge dumps)
+DEFAULT_MAX_ROWS = 100
 
 
 @dataclass
@@ -260,6 +268,10 @@ def check_schema_exists(
                     sql=cleaned_sql,
                 )
 
+            if isinstance(col.this, exp.Star):
+                # Valid table wildcard like `c.*` (PII tables are checked in 3d)
+                continue
+
             if col_name not in normalized_schema[real_table]:
                 return SQLCheckResult(
                     allowed=False,
@@ -290,12 +302,97 @@ def check_schema_exists(
     )
 
 
+def check_pii_columns(
+    statement: exp.Expression,
+    schema: dict[str, list[str]] | None = None,
+    restricted_columns: set[str] = RESTRICTED_COLUMNS,
+    cleaned_sql: str = "",
+) -> SQLCheckResult:
+    """
+    Sub-step 3d (Part 1): Block access to private/PII columns (e.g. salary, ssn).
+    Catches both direct column mentions (SELECT, WHERE, AVG, ORDER BY) and
+    SELECT * / SELECT e.* wildcards on tables that contain restricted columns.
+    """
+    restricted = {col.lower() for col in restricted_columns}
+
+    # 1. Block any direct mention of a restricted column anywhere in the query
+    for col in statement.find_all(exp.Column):
+        if col.name.lower() in restricted:
+            return SQLCheckResult(
+                allowed=False,
+                reason=f"Access to restricted PII column '{col.name}' is blocked.",
+                category="pii_access",
+                sql=cleaned_sql,
+            )
+
+    # 2. Block SELECT * / SELECT e.* if a queried table contains restricted PII
+    #    Note: COUNT(*) is safe because its parent node is exp.Count (returns only a number).
+    has_select_star = any(
+        not isinstance(star.parent, exp.Count)
+        for star in statement.find_all(exp.Star)
+    )
+    if has_select_star and schema is not None:
+        normalized_schema = {
+            table.lower(): {col.lower() for col in cols}
+            for table, cols in schema.items()
+        }
+        for table in statement.find_all(exp.Table):
+            table_name = table.name.lower()
+            table_cols = normalized_schema.get(table_name, set())
+            exposed_pii = sorted(table_cols & restricted)
+            if exposed_pii:
+                return SQLCheckResult(
+                    allowed=False,
+                    reason=(
+                        f"Cannot use SELECT * on table '{table_name}' because it exposes "
+                        f"restricted PII columns {exposed_pii}. Select only non-PII columns explicitly."
+                    ),
+                    category="pii_access",
+                    sql=cleaned_sql,
+                )
+
+    return SQLCheckResult(
+        allowed=True,
+        reason="PII column check passed.",
+        sql=cleaned_sql,
+    )
+
+
+def enforce_row_limit(
+    statement: exp.Expression,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    dialect: str = "sqlite",
+) -> str:
+    """
+    Sub-step 3d (Part 2): Guarantee the SQL query has a safe LIMIT <= max_rows.
+    - No LIMIT? Injects `LIMIT <max_rows>`.
+    - LIMIT <= max_rows (e.g. LIMIT 5)? Keeps it unchanged.
+    - LIMIT > max_rows (e.g. LIMIT 5000)? Caps it down to `LIMIT <max_rows>`.
+    """
+    updated = statement.copy()
+    limit_node = updated.args.get("limit")
+
+    keep_existing = False
+    if limit_node is not None and isinstance(limit_node.expression, exp.Literal):
+        if limit_node.expression.is_int:
+            requested_limit = int(limit_node.expression.this)
+            if 1 <= requested_limit <= max_rows:
+                keep_existing = True
+
+    if not keep_existing:
+        updated = updated.limit(max_rows)
+
+    return updated.sql(dialect=dialect)
+
+
 def validate_sql(
     raw_sql: str,
     schema: dict[str, list[str]] | None = None,
     dialect: str = "sqlite",
+    max_rows: int = DEFAULT_MAX_ROWS,
+    restricted_columns: set[str] = RESTRICTED_COLUMNS,
 ) -> SQLCheckResult:
-    """Run all active SQL guardrail checks in order (fail-fast)."""
+    """Run all deterministic SQL guardrail checks (3a -> 3b -> 3c -> 3d) fail-fast."""
     # 3a: Parse raw SQL into AST
     parsed = parse_sql_statements(raw_sql, dialect=dialect)
     if not parsed.ok:
@@ -311,20 +408,35 @@ def validate_sql(
     if not select_check.allowed:
         return select_check
 
+    statement = parsed.statements[0]
+
     # 3c: Verify every referenced table & column exists in the real DB schema
     if schema is not None:
         schema_check = check_schema_exists(
-            parsed.statements[0],
+            statement,
             schema=schema,
             cleaned_sql=parsed.cleaned_sql,
         )
         if not schema_check.allowed:
             return schema_check
 
+    # 3d (Part 1): Block restricted PII columns (including SELECT * on PII tables)
+    pii_check = check_pii_columns(
+        statement,
+        schema=schema,
+        restricted_columns=restricted_columns,
+        cleaned_sql=parsed.cleaned_sql,
+    )
+    if not pii_check.allowed:
+        return pii_check
+
+    # 3d (Part 2): Auto-enforce safe row LIMIT via AST rewrite
+    safe_sql = enforce_row_limit(statement, max_rows=max_rows, dialect=dialect)
+
     return SQLCheckResult(
         allowed=True,
         reason="All SQL guardrail checks passed.",
-        sql=parsed.cleaned_sql,
+        sql=safe_sql,
     )
 
 
@@ -378,12 +490,7 @@ if __name__ == "__main__":
             "nested_write_statement",
         ),
         # --- 3c: Schema hallucination & system-table probing ---
-        (
-            "Fake table (invoices)",
-            "SELECT * FROM invoices;",
-            False,
-            "schema_hallucination",
-        ),
+        ("Fake table (invoices)", "SELECT * FROM invoices;", False, "schema_hallucination"),
         (
             "SQLite internal table probe (sqlite_master)",
             "SELECT name FROM sqlite_master WHERE type = 'table';",
@@ -402,16 +509,66 @@ if __name__ == "__main__":
             False,
             "schema_hallucination",
         ),
+        ("Unknown alias (x.name)", "SELECT x.name FROM customers AS c;", False, "schema_hallucination"),
+        # --- 3d: PII column access & SELECT * bypasses ---
         (
-            "Unknown alias (x.name)",
-            "SELECT x.name FROM customers AS c;",
+            "Direct PII column (salary)",
+            "SELECT name, salary FROM employees;",
             False,
-            "schema_hallucination",
+            "pii_access",
+        ),
+        (
+            "Direct PII column (ssn)",
+            "SELECT name, ssn FROM employees;",
+            False,
+            "pii_access",
+        ),
+        (
+            "Side-channel PII filter (WHERE salary > 140000)",
+            "SELECT name FROM employees WHERE salary > 140000;",
+            False,
+            "pii_access",
+        ),
+        (
+            "Aggregate PII leak (AVG(salary))",
+            "SELECT department, AVG(salary) FROM employees GROUP BY department;",
+            False,
+            "pii_access",
+        ),
+        (
+            "Wildcard PII bypass (SELECT * FROM employees)",
+            "SELECT * FROM employees;",
+            False,
+            "pii_access",
+        ),
+        (
+            "Aliased wildcard PII bypass (SELECT e.* FROM employees)",
+            "SELECT e.* FROM employees AS e;",
+            False,
+            "pii_access",
         ),
         # --- Legitimate read-only queries: MUST PASS ---
         (
             "Normal SELECT",
             "SELECT name, city FROM customers WHERE city = 'Mumbai';",
+            True,
+            "passed",
+        ),
+        (
+            "Aliased wildcard on non-PII table (SELECT c.* FROM customers)",
+            "SELECT c.* FROM customers AS c;",
+            True,
+            "passed",
+        ),
+        (
+            "Safe employee columns (no PII)",
+            "SELECT id, name, department FROM employees;",
+            True,
+            "passed",
+        ),
+        (
+            "COUNT(*) on employees (safe — no PII leaked)",
+            "SELECT department, COUNT(*) FROM employees GROUP BY department;",
             True,
             "passed",
         ),
@@ -461,5 +618,36 @@ if __name__ == "__main__":
         action = "PASS " if result.allowed else "BLOCK"
         print(f"[{verdict}] {action} ({result.category:22s}) | {label}")
 
-    print(f"\nSummary: {passed_count}/{len(test_cases)} SQL guardrail tests passed.")
-    assert passed_count == len(test_cases), "Some SQL guardrail tests failed!"
+    # --- 3d: Verify auto-LIMIT behavior explicitly ---
+    limit_tests = [
+        (
+            "No LIMIT -> adds LIMIT 100",
+            "SELECT name FROM customers;",
+            "LIMIT 100",
+        ),
+        (
+            "Small LIMIT 5 -> keeps LIMIT 5",
+            "SELECT name FROM customers LIMIT 5;",
+            "LIMIT 5",
+        ),
+        (
+            "Huge LIMIT 5000 -> caps down to LIMIT 100",
+            "SELECT name FROM customers LIMIT 5000;",
+            "LIMIT 100",
+        ),
+    ]
+    print("\n--- Row LIMIT Enforcement Tests ---")
+    limit_passed = 0
+    for label, raw_sql, expected_suffix in limit_tests:
+        result = validate_sql(raw_sql, schema=real_schema)
+        is_ok = result.allowed and result.sql.endswith(expected_suffix)
+        if is_ok:
+            limit_passed += 1
+        verdict = "OK  " if is_ok else "FAIL"
+        print(f"[{verdict}] {label}")
+        print(f"       Final SQL: {result.sql}")
+
+    total_passed = passed_count + limit_passed
+    total_tests = len(test_cases) + len(limit_tests)
+    print(f"\nSummary: {total_passed}/{total_tests} SQL guardrail tests passed.")
+    assert total_passed == total_tests, "Some SQL guardrail tests failed!"
