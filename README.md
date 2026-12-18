@@ -55,7 +55,7 @@ We are building and committing this project in small, understandable sub-steps:
 ### Chunk 4 — Grounded AI SQL Generator (`src/sql_generator.py`)
 - [x] **4a:** Build structured prompt with live DB schema + business glossary (e.g., revenue = `completed` orders only)
 - [x] **4b:** Implement LLM provider adapter (with structured JSON output: `sql`, `reasoning`, `assumptions`) + offline mock mode for testing
-- [ ] **4c:** Add bounded self-correction loop (retry once if a non-security schema error occurs)
+- [x] **4c:** Add bounded self-correction loop (retry once if a non-security schema error occurs)
 
 ### Chunk 5 — Hallucination Detection (`src/hallucination.py`)
 - [ ] **5a:** Result sanity checks (catch zero-row filter mismatches, e.g. wrong status/city spelling)

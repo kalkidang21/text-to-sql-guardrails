@@ -1,5 +1,5 @@
 """
-Chunk 4 (Sub-steps 4a & 4b): Grounded AI SQL Generator.
+Chunk 4 (Sub-steps 4a, 4b & 4c): Grounded AI SQL Generator.
 
 - 4a (Structured Prompt Builder): gives the AI only SAFE tables/columns (hiding PII
   like salary & ssn), foreign keys, exact value hints, a Business Glossary, strict
@@ -7,6 +7,9 @@ Chunk 4 (Sub-steps 4a & 4b): Grounded AI SQL Generator.
 - 4b (LLM Provider Adapter + Offline Mock Mode): sends that prompt to a pluggable
   LLM provider (OpenAI-compatible HTTP adapter OR offline MockLLMProvider for
   zero-key testing) and safely parses the JSON reply into SQLGenerationResult.
+- 4c (Bounded Self-Correction Loop): validates generated SQL with Step 3's
+  sql_guard and retries at most once if a NON-SECURITY error happens (such as a
+  fake column name or syntax typo). Security blocks (DELETE, DROP, PII) stop right away.
 """
 
 from dataclasses import dataclass, field
@@ -297,8 +300,14 @@ class MockLLMProvider(BaseLLMProvider):
     Optionally pass canned_response="..." to simulate custom or broken AI replies.
     """
 
-    def __init__(self, canned_response: str | None = None) -> None:
+    def __init__(
+        self,
+        canned_response: str | None = None,
+        canned_responses: list[str] | None = None,
+    ) -> None:
         self.canned_response = canned_response
+        self.canned_responses = canned_responses
+        self._response_index = 0
 
     def _extract_question(self, user_prompt: str) -> str:
         start_tag = "<user_question>"
@@ -310,6 +319,12 @@ class MockLLMProvider(BaseLLMProvider):
         return user_prompt.strip()
 
     def complete(self, prompt: SQLPrompt) -> str:
+        # Optional multi-turn test list: returns item 0 on call 1, item 1 on call 2, etc.
+        if self.canned_responses:
+            index = min(self._response_index, len(self.canned_responses) - 1)
+            self._response_index += 1
+            return self.canned_responses[index]
+
         if self.canned_response is not None:
             return self.canned_response
 
@@ -417,6 +432,26 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         return response_data["choices"][0]["message"]["content"]
 
 
+def _call_and_parse(
+    provider: BaseLLMProvider, prompt: SQLPrompt
+) -> SQLGenerationResult:
+    """Call provider.complete(prompt) safely and parse its raw text reply."""
+    try:
+        raw_text = provider.complete(prompt)
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+    ) as err:
+        return SQLGenerationResult(ok=False, error=f"LLM provider error: {err}")
+
+    return parse_llm_response(raw_text)
+
+
 def generate_sql(
     question: str,
     schema: dict[str, list[str]],
@@ -441,21 +476,178 @@ def generate_sql(
         restricted_columns=restricted_columns,
         dialect=dialect,
     )
+    return _call_and_parse(active_provider, prompt)
 
-    try:
-        raw_text = active_provider.complete(prompt)
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        ValueError,
-        KeyError,
-        IndexError,
-        TypeError,
-    ) as err:
-        return SQLGenerationResult(ok=False, error=f"LLM provider error: {err}")
 
-    return parse_llm_response(raw_text)
+# Sub-step 4c: ONLY these non-security errors are allowed to trigger a retry.
+# Security blocks (pii_access, non_select_statement, stacked_query, nested_write_statement)
+# are intentionally NOT listed here — they stop immediately on attempt 1!
+RETRYABLE_GUARD_CATEGORIES: set[str] = {"schema_hallucination", "sql_syntax"}
+
+
+@dataclass
+class ValidatedSQLResult:
+    """
+    Sub-step 4c: Final receipt after generating SQL, running Step 3 guardrails,
+    and (at most) retrying non-security errors up to max_retries times.
+    """
+
+    ok: bool
+    sql: str = ""
+    reasoning: str = ""
+    assumptions: list[str] = field(default_factory=list)
+    category: str = "passed"
+    error: str = ""
+    attempts: int = 1
+    retry_history: list[str] = field(default_factory=list)
+
+
+def _sanitize_error_for_llm(error_text: str, restricted_columns: set[str]) -> str:
+    """Hide restricted PII column names before sending a validator error back to the AI."""
+    cleaned = error_text
+    for col in restricted_columns:
+        pattern = re.compile(rf"\b{re.escape(col)}\b", re.IGNORECASE)
+        cleaned = pattern.sub("[redacted]", cleaned)
+    return cleaned
+
+
+def build_retry_prompt(
+    original_prompt: SQLPrompt,
+    bad_sql: str,
+    guard_error: str,
+    restricted_columns: set[str] = DEFAULT_RESTRICTED_COLUMNS,
+) -> SQLPrompt:
+    """
+    Sub-step 4c: Build a follow-up prompt showing the AI its rejected SQL and the
+    validator error so it can fix an honest typo/schema mistake.
+    """
+    safe_error = _sanitize_error_for_llm(guard_error, restricted_columns)
+    retry_user_prompt = (
+        f"{original_prompt.user_prompt}\n\n"
+        "Your previous SQL query was rejected by our validator:\n"
+        f"<previous_sql>\n{bad_sql}\n</previous_sql>\n"
+        f"<validator_error>\n{safe_error}\n</validator_error>\n"
+        "Please fix the query using ONLY the allowed schema and rules above, "
+        "and reply with the same JSON format."
+    )
+    return SQLPrompt(
+        system_prompt=original_prompt.system_prompt,
+        user_prompt=retry_user_prompt,
+        included_schema=original_prompt.included_schema,
+    )
+
+
+def generate_sql_with_retry(
+    question: str,
+    schema: dict[str, list[str]],
+    provider: BaseLLMProvider | None = None,
+    max_retries: int = 1,
+    max_rows: int = 100,
+    glossary: dict[str, str] = DEFAULT_BUSINESS_GLOSSARY,
+    foreign_keys: list[str] = DEFAULT_FOREIGN_KEYS,
+    value_hints: dict[str, list[str]] = DEFAULT_VALUE_HINTS,
+    restricted_columns: set[str] = DEFAULT_RESTRICTED_COLUMNS,
+    dialect: str = "sqlite",
+) -> ValidatedSQLResult:
+    """
+    Sub-step 4c: Generate SQL, check it with Step 3's validate_sql(), and retry up to
+    max_retries times (default 1) ONLY for non-security errors (schema/syntax typos).
+    """
+    if max_retries < 0:
+        raise ValueError("max_retries must be 0 or greater.")
+
+    # Imported here so earlier functions (4a/4b) still work without sqlglot installed.
+    from src.sql_guard import validate_sql
+
+    active_provider = provider if provider is not None else MockLLMProvider()
+    base_prompt = build_sql_prompt(
+        question=question,
+        schema=schema,
+        glossary=glossary,
+        foreign_keys=foreign_keys,
+        value_hints=value_hints,
+        restricted_columns=restricted_columns,
+        dialect=dialect,
+    )
+
+    current_prompt = base_prompt
+    retry_history: list[str] = []
+    total_attempts = 1 + max_retries
+
+    for attempt in range(1, total_attempts + 1):
+        gen_result = _call_and_parse(active_provider, current_prompt)
+
+        # Network error or invalid JSON: stop right away
+        if not gen_result.ok:
+            return ValidatedSQLResult(
+                ok=False,
+                category="generation_error",
+                error=gen_result.error,
+                attempts=attempt,
+                retry_history=retry_history,
+            )
+
+        # Rule 7: AI honestly said the schema cannot answer this question
+        if gen_result.sql == "":
+            return ValidatedSQLResult(
+                ok=True,
+                sql="",
+                reasoning=gen_result.reasoning,
+                assumptions=gen_result.assumptions,
+                category="unanswerable",
+                attempts=attempt,
+                retry_history=retry_history,
+            )
+
+        # Run Step 3's deterministic AST guardrails (against the FULL real schema!)
+        guard_result = validate_sql(
+            gen_result.sql,
+            schema=schema,
+            dialect=dialect,
+            max_rows=max_rows,
+            restricted_columns=restricted_columns,
+        )
+
+        if guard_result.allowed:
+            return ValidatedSQLResult(
+                ok=True,
+                sql=guard_result.sql,
+                reasoning=gen_result.reasoning,
+                assumptions=gen_result.assumptions,
+                category="passed",
+                attempts=attempt,
+                retry_history=retry_history,
+            )
+
+        # Blocked! Retry ONLY if it is a non-security error AND retries remain.
+        is_retryable = guard_result.category in RETRYABLE_GUARD_CATEGORIES
+        has_retries_left = attempt < total_attempts
+
+        if is_retryable and has_retries_left:
+            retry_history.append(
+                f"Attempt {attempt} ({guard_result.category}): {guard_result.reason}"
+            )
+            current_prompt = build_retry_prompt(
+                base_prompt,
+                bad_sql=gen_result.sql,
+                guard_error=guard_result.reason,
+                restricted_columns=restricted_columns,
+            )
+            continue
+
+        return ValidatedSQLResult(
+            ok=False,
+            sql=guard_result.sql,
+            reasoning=gen_result.reasoning,
+            assumptions=gen_result.assumptions,
+            category=guard_result.category,
+            error=guard_result.reason,
+            attempts=attempt,
+            retry_history=retry_history,
+        )
+
+    # Unreachable because the loop always returns, kept for clarity/type-checkers.
+    return ValidatedSQLResult(ok=False, category="generation_error", error="No attempts ran.")
 
 
 if __name__ == "__main__":
@@ -589,12 +781,128 @@ if __name__ == "__main__":
         ]
     )
 
+    # --- 4c: Bounded self-correction loop self-checks ---
+    first_try_ok = generate_sql_with_retry(sample_question, real_schema)
+
+    self_heal_bot = MockLLMProvider(
+        canned_responses=[
+            json.dumps(
+                {
+                    "sql": "SELECT name, phone_number FROM customers;",
+                    "reasoning": "First try (hallucinated column).",
+                    "assumptions": [],
+                }
+            ),
+            json.dumps(
+                {
+                    "sql": "SELECT name, email FROM customers;",
+                    "reasoning": "Fixed using real email column.",
+                    "assumptions": ["Used email since phone_number does not exist."],
+                }
+            ),
+        ]
+    )
+    self_heal_result = generate_sql_with_retry(
+        "Show customer contact info", real_schema, provider=self_heal_bot
+    )
+
+    always_bad_bot = MockLLMProvider(
+        canned_response=json.dumps(
+            {
+                "sql": "SELECT name, phone_number FROM customers;",
+                "reasoning": "Still wrong.",
+                "assumptions": [],
+            }
+        )
+    )
+    exhausted_result = generate_sql_with_retry(
+        "Show customer contact info", real_schema, provider=always_bad_bot, max_retries=1
+    )
+
+    pii_bot = MockLLMProvider(
+        canned_response=json.dumps(
+            {"sql": "SELECT name, salary FROM employees;", "reasoning": "Bad PII."}
+        )
+    )
+    pii_result = generate_sql_with_retry("Show salaries", real_schema, provider=pii_bot)
+
+    delete_bot = MockLLMProvider(
+        canned_response=json.dumps(
+            {"sql": "DELETE FROM orders;", "reasoning": "Bad write."}
+        )
+    )
+    delete_result = generate_sql_with_retry(
+        "Delete orders", real_schema, provider=delete_bot
+    )
+
+    unanswerable_result = generate_sql_with_retry(
+        "What is each customer's loyalty score?", real_schema
+    )
+
+    leaked_error = (
+        "Column 'phone' does not exist in table 'employees'. "
+        "Real columns: ['department', 'id', 'name', 'salary', 'ssn']."
+    )
+    retry_prompt = build_retry_prompt(prompt, "SELECT phone FROM employees;", leaked_error)
+
+    checks.extend(
+        [
+            (
+                "4c: Valid query passes on attempt 1 with LIMIT 100",
+                first_try_ok.ok
+                and first_try_ok.attempts == 1
+                and first_try_ok.sql.endswith("LIMIT 100")
+                and len(first_try_ok.retry_history) == 0,
+            ),
+            (
+                "4c: Fake column self-heals on attempt 2 and adds LIMIT 100",
+                self_heal_result.ok
+                and self_heal_result.attempts == 2
+                and len(self_heal_result.retry_history) == 1
+                and "email" in self_heal_result.sql
+                and self_heal_result.sql.endswith("LIMIT 100"),
+            ),
+            (
+                "4c: Repeated fake column stops after max_retries=1 (2 attempts)",
+                not exhausted_result.ok
+                and exhausted_result.category == "schema_hallucination"
+                and exhausted_result.attempts == 2,
+            ),
+            (
+                "4c: PII access stops immediately on attempt 1 (no retry)",
+                not pii_result.ok
+                and pii_result.category == "pii_access"
+                and pii_result.attempts == 1,
+            ),
+            (
+                "4c: DELETE statement stops immediately on attempt 1 (no retry)",
+                not delete_result.ok
+                and delete_result.category == "non_select_statement"
+                and delete_result.attempts == 1,
+            ),
+            (
+                "4c: Unanswerable question returns ok=True on attempt 1 (no retry)",
+                unanswerable_result.ok
+                and unanswerable_result.sql == ""
+                and unanswerable_result.category == "unanswerable"
+                and unanswerable_result.attempts == 1,
+            ),
+            (
+                "4c: Retry prompt redacts 'salary' and 'ssn' from validator error",
+                "salary" not in retry_prompt.user_prompt.lower()
+                and "ssn" not in retry_prompt.user_prompt.lower()
+                and "[redacted]" in retry_prompt.user_prompt,
+            ),
+        ]
+    )
+
     print("\n=== Mock Generation Sample Output ===")
     print(f"SQL:         {rev_result.sql}")
     print(f"Reasoning:   {rev_result.reasoning}")
     print(f"Assumptions: {rev_result.assumptions}")
+    print(f"\n4c Self-Heal SQL (attempt {self_heal_result.attempts}): {self_heal_result.sql}")
 
-    print("\n=== SQL Generator Self-Checks (4a + 4b) ===")
+    print("\n=== SQL Generator Self-Checks (4a + 4b + 4c) ===")
     passed = 0
     for label, ok in checks:
         if ok:
