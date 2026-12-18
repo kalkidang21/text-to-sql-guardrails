@@ -1,17 +1,20 @@
 """
-Chunk 4 (Sub-step 4a): Grounded AI SQL Generator - Structured Prompt Builder.
+Chunk 4 (Sub-steps 4a & 4b): Grounded AI SQL Generator.
 
-Before asking an AI to write SQL, we build a clear, grounded prompt that gives it:
-1. Only the SAFE database tables and columns (hiding private PII like salary & ssn).
-2. Table relationships (foreign keys) so it writes accurate JOINs.
-3. Exact allowed column values (e.g. 'completed', 'cancelled', 'refunded').
-4. A Business Glossary so it uses company definitions (e.g. revenue = completed only).
-5. Strict rules and a fixed JSON reply format (sql, reasoning, assumptions).
-
-Notice: in 4a we only BUILD the prompt (no LLM API call yet — that is 4b!).
+- 4a (Structured Prompt Builder): gives the AI only SAFE tables/columns (hiding PII
+  like salary & ssn), foreign keys, exact value hints, a Business Glossary, strict
+  rules, and a fixed JSON reply format (sql, reasoning, assumptions).
+- 4b (LLM Provider Adapter + Offline Mock Mode): sends that prompt to a pluggable
+  LLM provider (OpenAI-compatible HTTP adapter OR offline MockLLMProvider for
+  zero-key testing) and safely parses the JSON reply into SQLGenerationResult.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
+import os
+import re
+import urllib.error
+import urllib.request
 
 # Private columns hidden from the AI prompt (matches RESTRICTED_COLUMNS in sql_guard.py).
 # Defense in depth: the AI never even sees these columns exist, AND 3d still blocks them.
@@ -179,6 +182,282 @@ def build_sql_prompt(
     )
 
 
+# Matches optional ```json ... ``` markdown fences an LLM may wrap around JSON.
+JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+@dataclass
+class SQLGenerationResult:
+    """
+    Sub-step 4b: Structured receipt returned after asking an LLM to write SQL.
+
+    Never crashes on bad JSON or network errors — returns ok=False with an error instead.
+    Note: ok=True with sql="" is valid when the question cannot be answered from the schema.
+    """
+
+    ok: bool
+    sql: str = ""
+    reasoning: str = ""
+    assumptions: list[str] = field(default_factory=list)
+    raw_response: str = ""
+    error: str = ""
+
+
+def parse_llm_response(raw_text: str) -> SQLGenerationResult:
+    """
+    Sub-step 4b: Safely convert raw LLM text into a SQLGenerationResult.
+    Strips optional ```json ... ``` fences and checks required fields and types.
+    """
+    cleaned = raw_text.strip()
+    match = JSON_FENCE_RE.match(cleaned)
+    if match:
+        cleaned = match.group(1).strip()
+
+    if not cleaned:
+        return SQLGenerationResult(
+            ok=False,
+            raw_response=raw_text,
+            error="LLM returned an empty response.",
+        )
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as err:
+        return SQLGenerationResult(
+            ok=False,
+            raw_response=raw_text,
+            error=f"LLM response is not valid JSON: {err}",
+        )
+
+    if not isinstance(data, dict):
+        return SQLGenerationResult(
+            ok=False,
+            raw_response=raw_text,
+            error="LLM JSON response must be an object with a 'sql' key.",
+        )
+
+    if "sql" not in data or not isinstance(data["sql"], str):
+        return SQLGenerationResult(
+            ok=False,
+            raw_response=raw_text,
+            error="LLM JSON response is missing a string 'sql' field.",
+        )
+
+    reasoning = data.get("reasoning", "")
+    if not isinstance(reasoning, str):
+        return SQLGenerationResult(
+            ok=False,
+            raw_response=raw_text,
+            error="'reasoning' field must be a string.",
+        )
+
+    assumptions = data.get("assumptions", [])
+    if not isinstance(assumptions, list):
+        return SQLGenerationResult(
+            ok=False,
+            raw_response=raw_text,
+            error="'assumptions' field must be a list of strings.",
+        )
+
+    clean_assumptions: list[str] = []
+    for item in assumptions:
+        if not isinstance(item, str):
+            return SQLGenerationResult(
+                ok=False,
+                raw_response=raw_text,
+                error="Every item inside 'assumptions' must be a string.",
+            )
+        clean_assumptions.append(item)
+
+    return SQLGenerationResult(
+        ok=True,
+        sql=data["sql"].strip(),
+        reasoning=reasoning.strip(),
+        assumptions=clean_assumptions,
+        raw_response=raw_text,
+    )
+
+
+class BaseLLMProvider:
+    """
+    Sub-step 4b: Shared interface (adapter contract) for any LLM backend.
+    Every provider must implement complete(prompt) -> raw JSON text string.
+    """
+
+    def complete(self, prompt: SQLPrompt) -> str:
+        raise NotImplementedError("Subclasses must implement complete(prompt).")
+
+
+class MockLLMProvider(BaseLLMProvider):
+    """
+    Offline fake LLM for deterministic testing and demos (no API key needed).
+    Optionally pass canned_response="..." to simulate custom or broken AI replies.
+    """
+
+    def __init__(self, canned_response: str | None = None) -> None:
+        self.canned_response = canned_response
+
+    def _extract_question(self, user_prompt: str) -> str:
+        start_tag = "<user_question>"
+        end_tag = "</user_question>"
+        start = user_prompt.find(start_tag)
+        end = user_prompt.find(end_tag)
+        if start != -1 and end != -1 and end > start:
+            return user_prompt[start + len(start_tag) : end].strip()
+        return user_prompt.strip()
+
+    def complete(self, prompt: SQLPrompt) -> str:
+        if self.canned_response is not None:
+            return self.canned_response
+
+        question = self._extract_question(prompt.user_prompt).lower()
+
+        if "revenue" in question and "city" in question:
+            reply = {
+                "sql": (
+                    "SELECT c.city, SUM(o.amount) AS total_revenue "
+                    "FROM customers AS c "
+                    "JOIN orders AS o ON c.id = o.customer_id "
+                    "WHERE o.status = 'completed' "
+                    "GROUP BY c.city;"
+                ),
+                "reasoning": "Joins customers with completed orders and sums amount per city.",
+                "assumptions": ["Followed glossary: revenue counts only 'completed' orders."],
+            }
+        elif "revenue" in question:
+            reply = {
+                "sql": "SELECT SUM(amount) AS total_revenue FROM orders WHERE status = 'completed';",
+                "reasoning": "Sums order amounts where status is 'completed'.",
+                "assumptions": ["Excluded 'cancelled' and 'refunded' orders per glossary."],
+            }
+        elif "headcount" in question or "how many employees" in question:
+            reply = {
+                "sql": "SELECT COUNT(*) AS headcount FROM employees;",
+                "reasoning": "Counts all rows in the employees table.",
+                "assumptions": [],
+            }
+        elif "employees" in question:
+            reply = {
+                "sql": "SELECT id, name, department FROM employees;",
+                "reasoning": "Lists only the non-private columns visible in the schema.",
+                "assumptions": [],
+            }
+        elif "customers" in question:
+            reply = {
+                "sql": "SELECT id, name, email, city FROM customers;",
+                "reasoning": "Returns customer details from the customers table.",
+                "assumptions": [],
+            }
+        elif "orders" in question:
+            reply = {
+                "sql": "SELECT id, customer_id, product, amount, status, order_date FROM orders;",
+                "reasoning": "Returns all columns from the orders table.",
+                "assumptions": [],
+            }
+        else:
+            reply = {
+                "sql": "",
+                "reasoning": "The requested data is not available in the provided schema.",
+                "assumptions": ["No matching table or column exists for this question."],
+            }
+
+        return json.dumps(reply)
+
+
+class OpenAICompatibleProvider(BaseLLMProvider):
+    """
+    Live HTTP adapter using Python's built-in urllib (zero extra packages).
+    Works with OpenAI, Gemini's OpenAI endpoint, Groq, or local Ollama by changing
+    base_url and model (reads LLM_API_KEY from the environment if api_key is omitted).
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "gpt-4o-mini",
+        base_url: str = "https://api.openai.com/v1/chat/completions",
+        timeout: float = 30.0,
+    ) -> None:
+        resolved_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
+        if not resolved_key.strip():
+            raise ValueError(
+                "Missing API key. Pass api_key=... or set the LLM_API_KEY environment variable."
+            )
+        self.api_key = resolved_key.strip()
+        self.model = model
+        self.base_url = base_url
+        self.timeout = timeout
+
+    def complete(self, prompt: SQLPrompt) -> str:
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": prompt.system_prompt},
+                {"role": "user", "content": prompt.user_prompt},
+            ],
+        }
+        body_bytes = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            url=self.base_url,
+            data=body_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            response_text = response.read().decode("utf-8")
+
+        response_data = json.loads(response_text)
+        return response_data["choices"][0]["message"]["content"]
+
+
+def generate_sql(
+    question: str,
+    schema: dict[str, list[str]],
+    provider: BaseLLMProvider | None = None,
+    glossary: dict[str, str] = DEFAULT_BUSINESS_GLOSSARY,
+    foreign_keys: list[str] = DEFAULT_FOREIGN_KEYS,
+    value_hints: dict[str, list[str]] = DEFAULT_VALUE_HINTS,
+    restricted_columns: set[str] = DEFAULT_RESTRICTED_COLUMNS,
+    dialect: str = "sqlite",
+) -> SQLGenerationResult:
+    """
+    Sub-step 4a + 4b: Build the grounded prompt, call the LLM provider (defaults to
+    offline MockLLMProvider), and parse its JSON reply into SQLGenerationResult.
+    """
+    active_provider = provider if provider is not None else MockLLMProvider()
+    prompt = build_sql_prompt(
+        question=question,
+        schema=schema,
+        glossary=glossary,
+        foreign_keys=foreign_keys,
+        value_hints=value_hints,
+        restricted_columns=restricted_columns,
+        dialect=dialect,
+    )
+
+    try:
+        raw_text = active_provider.complete(prompt)
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+    ) as err:
+        return SQLGenerationResult(ok=False, error=f"LLM provider error: {err}")
+
+    return parse_llm_response(raw_text)
+
+
 if __name__ == "__main__":
     from pathlib import Path
     import sys
@@ -245,7 +524,77 @@ if __name__ == "__main__":
         ),
     ]
 
-    print("\n=== Prompt Builder Self-Checks ===")
+    # --- 4b: Live mock generation + parser + adapter self-checks ---
+    rev_result = generate_sql(sample_question, real_schema)
+    headcount_result = generate_sql("What is our company headcount?", real_schema)
+    unknown_result = generate_sql("What is each customer's loyalty score?", real_schema)
+    fenced_result = parse_llm_response(
+        '```json\n{"sql": "SELECT id FROM orders;", "reasoning": "ok", "assumptions": []}\n```'
+    )
+    bad_json_result = generate_sql(
+        sample_question,
+        real_schema,
+        provider=MockLLMProvider(canned_response="Sorry, not JSON!"),
+    )
+    missing_sql_result = parse_llm_response('{"reasoning": "forgot sql"}')
+    bad_assumptions_result = parse_llm_response(
+        '{"sql": "SELECT 1;", "assumptions": "not a list"}'
+    )
+
+    missing_key_raised = False
+    try:
+        OpenAICompatibleProvider(api_key="")
+    except ValueError:
+        missing_key_raised = True
+
+    checks.extend(
+        [
+            (
+                "4b: Mock revenue-by-city returns valid SQL with status = 'completed'",
+                rev_result.ok
+                and "status = 'completed'" in rev_result.sql
+                and len(rev_result.reasoning) > 0
+                and len(rev_result.assumptions) > 0,
+            ),
+            (
+                "4b: Mock headcount returns COUNT(*)",
+                headcount_result.ok and "COUNT(*)" in headcount_result.sql,
+            ),
+            (
+                "4b: Unknown question returns ok=True with empty sql (Rule 7)",
+                unknown_result.ok
+                and unknown_result.sql == ""
+                and len(unknown_result.assumptions) > 0,
+            ),
+            (
+                "4b: parse_llm_response strips ```json ... ``` markdown fences",
+                fenced_result.ok and fenced_result.sql == "SELECT id FROM orders;",
+            ),
+            (
+                "4b: Broken JSON returns ok=False safely without crashing",
+                not bad_json_result.ok and "not valid JSON" in bad_json_result.error,
+            ),
+            (
+                "4b: JSON missing 'sql' field returns ok=False",
+                not missing_sql_result.ok and "missing" in missing_sql_result.error,
+            ),
+            (
+                "4b: Non-list 'assumptions' returns ok=False",
+                not bad_assumptions_result.ok,
+            ),
+            (
+                "4b: OpenAICompatibleProvider rejects empty API key",
+                missing_key_raised,
+            ),
+        ]
+    )
+
+    print("\n=== Mock Generation Sample Output ===")
+    print(f"SQL:         {rev_result.sql}")
+    print(f"Reasoning:   {rev_result.reasoning}")
+    print(f"Assumptions: {rev_result.assumptions}")
+
+    print("\n=== SQL Generator Self-Checks (4a + 4b) ===")
     passed = 0
     for label, ok in checks:
         if ok:
@@ -253,5 +602,5 @@ if __name__ == "__main__":
         status = "OK  " if ok else "FAIL"
         print(f"[{status}] {label}")
 
-    print(f"\nSummary: {passed}/{len(checks)} prompt builder tests passed.")
-    assert passed == len(checks), "Some prompt builder tests failed!"
+    print(f"\nSummary: {passed}/{len(checks)} SQL generator tests passed.")
+    assert passed == len(checks), "Some SQL generator tests failed!"
