@@ -59,7 +59,7 @@ We are building and committing this project in small, understandable sub-steps:
 
 ### Chunk 5 — Hallucination Detection (`src/hallucination.py`)
 - [x] **5a:** Result sanity checks (catch zero-row filter mismatches, e.g. wrong status/city spelling)
-- [ ] **5b:** Semantic alignment verifier (check whether SQL logic truly matches the user's English question)
+- [x] **5b:** Semantic alignment verifier (check whether SQL logic truly matches the user's English question)
 - [ ] **5c:** Answer faithfulness check (verify numbers in the English summary match the actual SQL result rows)
 - [ ] **5d:** Output PII masking (redact accidental emails/SSNs in returned cells)
 

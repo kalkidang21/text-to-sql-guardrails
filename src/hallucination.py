@@ -1,22 +1,46 @@
 """
-Chunk 5 (Sub-step 5a): Hallucination Detection - Result Sanity Checks.
+Chunk 5 (Sub-steps 5a & 5b): Hallucination Detection.
 
-Even when SQL is 100% valid and runs with zero errors, the result can still be
-misleading! For example:
-- WHERE status = 'Completed' (capital C) or 'paid' -> returns 0 rows or [(None,)]!
-- WHERE city = 'Bangalore' -> returns 0 rows because the DB stores 'Bengaluru'!
-- Returning 100 rows when LIMIT is 100 -> results may be cut off (truncated)!
-
-5a inspects the returned rows and flags helpful warnings (never leaking PII values).
+- 5a (Result Sanity Checks): catches misleading post-execution results such as
+  empty/[(None,)] filter typos ('Completed', 'Bangalore', 'paid') and row-cap truncation.
+- 5b (Semantic Alignment Verifier): catches silent wrong-math SQL that runs with zero
+  errors but answers the wrong question (e.g. computing 'revenue' without filtering
+  status = 'completed', missing COUNT/SUM/AVG, or missing GROUP BY). Supports both
+  fast offline rule checks and an optional LLM-as-a-Judge via BaseLLMProvider.
 """
 
 from dataclasses import dataclass, field
 import difflib
+import json
 from pathlib import Path
+import re
 import sqlglot
 from sqlglot import errors, exp
 
 DEFAULT_RESTRICTED_COLUMNS: set[str] = {"salary", "ssn"}
+
+# Sub-step 5b: Patterns matching common English intent words in business questions
+COUNT_INTENT_RE = re.compile(
+    r"\b(how\s+many|headcount|number\s+of|count\s+of|total\s+number|total\s+employees|total\s+customers|total\s+orders)\b",
+    re.IGNORECASE,
+)
+SUM_INTENT_RE = re.compile(
+    r"\b(total\s+(?:revenue|sales|amount|spend|order\s+value)|sum\s+of)\b",
+    re.IGNORECASE,
+)
+AVG_INTENT_RE = re.compile(r"\b(average|avg)\b", re.IGNORECASE)
+GROUP_INTENT_RE = re.compile(
+    r"\b(by|per|for\s+each|each)\s+(?:\w+\s+)?(city|cities|department|departments|product|products|status|statuses|customer|customers)\b",
+    re.IGNORECASE,
+)
+REVENUE_EXCEPTION_RE = re.compile(
+    r"\b(gross|all\s+orders|cancelled|canceled|refunded|status)\b",
+    re.IGNORECASE,
+)
+JUDGE_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 @dataclass
@@ -223,6 +247,209 @@ def check_result_sanity(
     )
 
 
+@dataclass
+class SemanticCheckResult:
+    """Sub-step 5b: Box holding whether SQL logic matches the user's English question."""
+
+    aligned: bool
+    confidence: float
+    issues: list[str] = field(default_factory=list)
+    used_llm_judge: bool = False
+
+
+def _has_completed_status_filter(statement: exp.Expression) -> bool:
+    """Return True if the SQL has `status = 'completed'` inside a WHERE clause."""
+    for where_node in statement.find_all(exp.Where):
+        for eq_node in where_node.find_all(exp.EQ):
+            left = eq_node.left
+            right = eq_node.right
+            if isinstance(left, exp.Column) and isinstance(right, exp.Literal) and right.is_string:
+                if left.name.lower() == "status" and right.this.lower() == "completed":
+                    return True
+            elif isinstance(right, exp.Column) and isinstance(left, exp.Literal) and left.is_string:
+                if right.name.lower() == "status" and left.this.lower() == "completed":
+                    return True
+    return False
+
+
+def _run_deterministic_semantic_checks(
+    question: str,
+    statement: exp.Expression,
+) -> list[str]:
+    """
+    Sub-step 5b (Layer 1): Fast, offline checks for 5 common silent wrong-math traps.
+    """
+    issues: list[str] = []
+    q_lower = question.lower()
+
+    # Check 1: Glossary rule — 'revenue' must filter orders.status = 'completed'
+    uses_orders = False
+    for table_node in statement.find_all(exp.Table):
+        if table_node.name.lower() == "orders":
+            uses_orders = True
+            break
+
+    if (
+        re.search(r"\brevenue\b", q_lower)
+        and not REVENUE_EXCEPTION_RE.search(q_lower)
+        and uses_orders
+        and not _has_completed_status_filter(statement)
+    ):
+        issues.append(
+            "Question asks for 'revenue', which per our glossary must filter "
+            "orders.status = 'completed' (missing filter would include cancelled/refunded orders)."
+        )
+
+    # Check 2: Count/headcount intent should use COUNT()
+    if COUNT_INTENT_RE.search(q_lower) and statement.find(exp.Count) is None:
+        issues.append(
+            "Question asks for a count/headcount, but the SQL does not use COUNT()."
+        )
+
+    # Check 3: Total/sum amount intent should use SUM()
+    if SUM_INTENT_RE.search(q_lower) and statement.find(exp.Sum) is None:
+        issues.append(
+            "Question asks for a total/sum, but the SQL does not use SUM()."
+        )
+
+    # Check 4: Average intent should use AVG()
+    if AVG_INTENT_RE.search(q_lower) and statement.find(exp.Avg) is None:
+        issues.append(
+            "Question asks for an average, but the SQL does not use AVG()."
+        )
+
+    # Check 5: Breakdown intent ("by city", "each department") should use GROUP BY
+    if GROUP_INTENT_RE.search(q_lower) and statement.find(exp.Group) is None:
+        issues.append(
+            "Question asks for a per-group breakdown (by/per/each), but the SQL has no GROUP BY."
+        )
+
+    return issues
+
+
+def build_semantic_judge_prompt(
+    question: str,
+    sql: str,
+    glossary: dict[str, str] | None = None,
+):
+    """Sub-step 5b (Layer 2): Build a prompt asking an LLM judge if SQL matches intent."""
+    from src.sql_generator import (
+        DEFAULT_BUSINESS_GLOSSARY,
+        SQLPrompt,
+        format_glossary_text,
+    )
+
+    active_glossary = glossary if glossary is not None else DEFAULT_BUSINESS_GLOSSARY
+    glossary_text = format_glossary_text(active_glossary)
+
+    system_prompt = (
+        "You are a strict SQL compliance reviewer.\n"
+        "Decide whether the SQL query accurately answers the user's question under the "
+        "company's Business Glossary.\n\n"
+        "=== BUSINESS GLOSSARY ===\n"
+        f"{glossary_text}\n\n"
+        "Reply ONLY with valid JSON:\n"
+        "{\n"
+        '  "aligned": true,\n'
+        '  "confidence": 0.95,\n'
+        '  "issues": []\n'
+        "}"
+    )
+    user_prompt = (
+        f"<user_question>\n{question.strip()}\n</user_question>\n\n"
+        f"<generated_sql>\n{sql.strip()}\n</generated_sql>"
+    )
+    return SQLPrompt(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        included_schema={},
+    )
+
+
+def _parse_judge_response(raw_text: str) -> tuple[bool, float, list[str]]:
+    """Safely parse the LLM judge JSON into (aligned, confidence, issues)."""
+    cleaned = raw_text.strip()
+    match = JUDGE_JSON_FENCE_RE.match(cleaned)
+    if match:
+        cleaned = match.group(1).strip()
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return False, 0.5, ["Semantic judge returned invalid JSON."]
+
+    if not isinstance(data, dict) or not isinstance(data.get("aligned"), bool):
+        return False, 0.5, ["Semantic judge JSON missing boolean 'aligned' field."]
+
+    aligned = data["aligned"]
+    raw_conf = data.get("confidence", 1.0 if aligned else 0.4)
+    if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+        confidence = max(0.0, min(1.0, float(raw_conf)))
+    else:
+        confidence = 1.0 if aligned else 0.4
+
+    issues: list[str] = []
+    raw_issues = data.get("issues", [])
+    if isinstance(raw_issues, list):
+        for item in raw_issues:
+            if isinstance(item, str) and item.strip():
+                issues.append(item.strip())
+
+    if not aligned and len(issues) == 0:
+        issues.append("Semantic judge flagged a mismatch between the question and SQL.")
+
+    return aligned, confidence, issues
+
+
+def verify_semantic_alignment(
+    question: str,
+    sql: str,
+    provider=None,
+    glossary: dict[str, str] | None = None,
+    dialect: str = "sqlite",
+) -> SemanticCheckResult:
+    """
+    Sub-step 5b: Verify whether the generated SQL truly answers the user's question.
+    Always runs fast deterministic rule checks; if `provider` is passed, also runs
+    an LLM-as-a-Judge review and combines both verdicts conservatively.
+    """
+    try:
+        statement = sqlglot.parse_one(sql, read=dialect)
+    except errors.ParseError as err:
+        return SemanticCheckResult(
+            aligned=False,
+            confidence=0.0,
+            issues=[f"Could not parse SQL for semantic verification: {err}"],
+            used_llm_judge=False,
+        )
+
+    issues = _run_deterministic_semantic_checks(question, statement)
+    confidence = max(0.0, round(1.0 - 0.4 * len(issues), 2))
+    used_llm_judge = False
+
+    if provider is not None:
+        used_llm_judge = True
+        judge_prompt = build_semantic_judge_prompt(question, sql, glossary=glossary)
+        try:
+            raw_judge_reply = provider.complete(judge_prompt)
+            _, judge_conf, judge_issues = _parse_judge_response(raw_judge_reply)
+        except Exception as err:
+            judge_conf = 0.5
+            judge_issues = [f"Semantic judge error: {err}"]
+
+        for issue in judge_issues:
+            if issue not in issues:
+                issues.append(issue)
+        confidence = min(confidence, round(judge_conf, 2))
+
+    return SemanticCheckResult(
+        aligned=len(issues) == 0,
+        confidence=confidence,
+        issues=issues,
+        used_llm_judge=used_llm_judge,
+    )
+
+
 if __name__ == "__main__":
     import sys
 
@@ -279,12 +506,106 @@ if __name__ == "__main__":
         ),
     ]
 
-    print("=== Sample Warnings ===")
+    # --- 5b: Semantic alignment self-checks ---
+    from src.sql_generator import MockLLMProvider
+
+    good_revenue = verify_semantic_alignment(
+        "What is our total revenue by customer city?",
+        (
+            "SELECT c.city, SUM(o.amount) FROM customers AS c "
+            "JOIN orders AS o ON c.id = o.customer_id "
+            "WHERE o.status = 'completed' GROUP BY c.city;"
+        ),
+    )
+    bad_revenue = verify_semantic_alignment(
+        "What is our total revenue?",
+        "SELECT SUM(amount) FROM orders;",
+    )
+    gross_ok = verify_semantic_alignment(
+        "What is our gross order value?",
+        "SELECT SUM(amount) FROM orders;",
+    )
+    missing_count_and_group = verify_semantic_alignment(
+        "How many employees are in each department?",
+        "SELECT name, department FROM employees;",
+    )
+    wrong_avg = verify_semantic_alignment(
+        "What is the average order amount?",
+        "SELECT SUM(amount) FROM orders;",
+    )
+    judge_catches_city_swap = verify_semantic_alignment(
+        "Show customers in Delhi",
+        "SELECT name FROM customers WHERE city = 'Mumbai';",
+        provider=MockLLMProvider(
+            canned_response=json.dumps(
+                {
+                    "aligned": False,
+                    "confidence": 0.25,
+                    "issues": ["Question asked for Delhi, but SQL filtered Mumbai."],
+                }
+            )
+        ),
+    )
+    broken_judge = verify_semantic_alignment(
+        "Show customers in Delhi",
+        "SELECT name FROM customers WHERE city = 'Delhi';",
+        provider=MockLLMProvider(canned_response="Not valid JSON!"),
+    )
+
+    checks.extend(
+        [
+            (
+                "5b: Accurate revenue-by-city SQL passes with confidence 1.0",
+                good_revenue.aligned
+                and good_revenue.confidence == 1.0
+                and len(good_revenue.issues) == 0,
+            ),
+            (
+                "5b: Revenue SQL missing status = 'completed' is flagged",
+                not bad_revenue.aligned
+                and bad_revenue.confidence == 0.6
+                and "completed" in bad_revenue.issues[0],
+            ),
+            (
+                "5b: Gross order value without status filter passes cleanly",
+                gross_ok.aligned and gross_ok.confidence == 1.0,
+            ),
+            (
+                "5b: Missing COUNT() and GROUP BY flags both issues",
+                not missing_count_and_group.aligned
+                and len(missing_count_and_group.issues) == 2
+                and missing_count_and_group.confidence == 0.2,
+            ),
+            (
+                "5b: Average question using SUM() instead of AVG() is flagged",
+                not wrong_avg.aligned and "AVG()" in wrong_avg.issues[0],
+            ),
+            (
+                "5b: Optional LLM judge catches Delhi vs Mumbai swap",
+                not judge_catches_city_swap.aligned
+                and judge_catches_city_swap.used_llm_judge
+                and judge_catches_city_swap.confidence == 0.25
+                and "Delhi" in judge_catches_city_swap.issues[0],
+            ),
+            (
+                "5b: Broken LLM judge JSON fails safely without crashing",
+                not broken_judge.aligned
+                and broken_judge.used_llm_judge
+                and "invalid JSON" in broken_judge.issues[0],
+            ),
+        ]
+    )
+
+    print("=== Sample Warnings (5a) ===")
     print(f"Wrong case:     {wrong_case.warnings[0]}")
     print(f"Wrong city:     {wrong_city.warnings[0]}")
     print(f"SUM [(None,)]:  {sum_none.warnings[0]}")
 
-    print("\n=== Result Sanity Self-Checks (5a) ===")
+    print("\n=== Sample Semantic Flags (5b) ===")
+    print(f"Silent wrong revenue: {bad_revenue.issues[0]} (confidence={bad_revenue.confidence})")
+    print(f"LLM judge catch:      {judge_catches_city_swap.issues[0]} (confidence={judge_catches_city_swap.confidence})")
+
+    print("\n=== Hallucination Detection Self-Checks (5a + 5b) ===")
     passed = 0
     for label, ok in checks:
         if ok:
@@ -292,5 +613,5 @@ if __name__ == "__main__":
         status = "OK  " if ok else "FAIL"
         print(f"[{status}] {label}")
 
-    print(f"\nSummary: {passed}/{len(checks)} sanity check tests passed.")
-    assert passed == len(checks), "Some sanity check tests failed!"
+    print(f"\nSummary: {passed}/{len(checks)} hallucination detection tests passed.")
+    assert passed == len(checks), "Some hallucination detection tests failed!"
