@@ -68,7 +68,7 @@ We are building and committing this project in small, understandable sub-steps:
 - [x] **6b:** Add append-only compliance audit log (`audit_log.jsonl`) recording every request, SQL, check outcome, and verdict
 
 ### Chunk 7 — Interactive Web UI & Adversarial Test Suite
-- [ ] **7a:** Build interactive web UI (`app.py`) displaying live green/red badges for every guardrail checkpoint, SQL, assumptions, results, and audit trail
+- [x] **7a:** Build interactive web UI (`app.py`) displaying live green/red badges for every guardrail checkpoint, SQL, assumptions, results, and audit trail
 - [ ] **7b:** Add automated adversarial test suite (`tests/`) covering SQL injection, prompt injection, PII leaks, fake columns, and silent wrong-math traps
 
 ---
