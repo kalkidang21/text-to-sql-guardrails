@@ -65,7 +65,7 @@ We are building and committing this project in small, understandable sub-steps:
 
 ### Chunk 6 — Full Pipeline & Compliance Audit Log (`src/pipeline.py`)
 - [x] **6a:** Connect all checkpoints end-to-end into one clean pipeline function
-- [ ] **6b:** Add append-only compliance audit log (`audit_log.jsonl`) recording every request, SQL, check outcome, and verdict
+- [x] **6b:** Add append-only compliance audit log (`audit_log.jsonl`) recording every request, SQL, check outcome, and verdict
 
 ### Chunk 7 — Interactive Web UI & Adversarial Test Suite
 - [ ] **7a:** Build interactive web UI (`app.py`) displaying live green/red badges for every guardrail checkpoint, SQL, assumptions, results, and audit trail
