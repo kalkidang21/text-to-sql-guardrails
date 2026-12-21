@@ -1,5 +1,5 @@
 """
-Chunk 5 (Sub-steps 5a, 5b & 5c): Hallucination Detection.
+Chunk 5 (Sub-steps 5a, 5b, 5c & 5d): Hallucination Detection & Output Safety.
 
 - 5a (Result Sanity Checks): catches misleading post-execution results such as
   empty/[(None,)] filter typos ('Completed', 'Bangalore', 'paid') and row-cap truncation.
@@ -9,6 +9,8 @@ Chunk 5 (Sub-steps 5a, 5b & 5c): Hallucination Detection.
   fast offline rule checks and an optional LLM-as-a-Judge via BaseLLMProvider.
 - 5c (Answer Faithfulness Check): verifies every number cited in a natural-language
   summary actually matches a real value (or row count) in the executed SQL result rows.
+- 5d (Output PII Masking): scans returned cells and summary text to redact emails
+  (a***@example.com) and accidental SSNs (***-**-****) before showing output to users.
 """
 
 from dataclasses import dataclass, field
@@ -46,6 +48,12 @@ JUDGE_JSON_FENCE_RE = re.compile(
 
 # Sub-step 5c: Extracts numbers like 5, -50.5, 2,900, 1,00,000 (skipping words like Q3/col1)
 NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:,\d+)*(?:\.\d+)?")
+
+# Sub-step 5d: Output PII patterns (SSNs and emails inside returned cells or summaries)
+SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+EMAIL_RE = re.compile(
+    r"\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b"
+)
 
 
 @dataclass
@@ -540,6 +548,66 @@ def check_answer_faithfulness(
     )
 
 
+@dataclass
+class PIIMaskResult:
+    """Sub-step 5d: Box holding masked output rows and a summary of what was redacted."""
+
+    masked_rows: list[tuple]
+    redaction_count: int = 0
+    pii_types_found: list[str] = field(default_factory=list)
+
+
+def mask_text_pii(text: str) -> tuple[str, int, list[str]]:
+    """
+    Sub-step 5d: Mask SSNs and email addresses inside one text string.
+    Returns (masked_text, redaction_count, pii_types_found).
+    """
+    masked = text
+    total_count = 0
+    found_types: list[str] = []
+
+    masked, ssn_count = SSN_RE.subn("***-**-****", masked)
+    if ssn_count > 0:
+        total_count += ssn_count
+        found_types.append("ssn")
+
+    masked, email_count = EMAIL_RE.subn(r"\1***@\2", masked)
+    if email_count > 0:
+        total_count += email_count
+        found_types.append("email")
+
+    return masked, total_count, found_types
+
+
+def mask_output_rows(rows: list[tuple]) -> PIIMaskResult:
+    """
+    Sub-step 5d: Scan every string cell in SQL result rows and mask emails/SSNs.
+    Leaves non-string cells (int, float, None) untouched and never mutates input rows.
+    """
+    masked_rows: list[tuple] = []
+    total_redactions = 0
+    types_seen: set[str] = set()
+
+    for row in rows:
+        new_cells: list[object] = []
+        for cell in row:
+            if isinstance(cell, str):
+                cleaned_cell, count, found_types = mask_text_pii(cell)
+                new_cells.append(cleaned_cell)
+                total_redactions += count
+                for pii_type in found_types:
+                    types_seen.add(pii_type)
+            else:
+                new_cells.append(cell)
+        masked_rows.append(tuple(new_cells))
+
+    return PIIMaskResult(
+        masked_rows=masked_rows,
+        redaction_count=total_redactions,
+        pii_types_found=sorted(types_seen),
+    )
+
+
 if __name__ == "__main__":
     import sys
 
@@ -741,6 +809,50 @@ if __name__ == "__main__":
         ]
     )
 
+    # --- 5d: Output PII masking self-checks ---
+    customer_rows = [(1, "Aarav Sharma", "aarav@example.com", "Mumbai")]
+    masked_customers = mask_output_rows(customer_rows)
+    accidental_ssn = mask_output_rows([("Note: SSN 123-45-6789 on file",)])
+    mixed_pii = mask_output_rows(
+        [(101, 500.0, None, "Contact maya@example.com or 234-56-7890")]
+    )
+    clean_rows = mask_output_rows([("completed", 5, 2900.0)])
+
+    checks.extend(
+        [
+            (
+                "5d: Masks customer email to a***@example.com without mutating input",
+                masked_customers.masked_rows
+                == [(1, "Aarav Sharma", "a***@example.com", "Mumbai")]
+                and masked_customers.redaction_count == 1
+                and masked_customers.pii_types_found == ["email"]
+                and customer_rows[0][2] == "aarav@example.com",
+            ),
+            (
+                "5d: Redacts accidental SSN hidden inside free text",
+                accidental_ssn.masked_rows == [("Note: SSN ***-**-**** on file",)]
+                and "123-45-6789" not in accidental_ssn.masked_rows[0][0]
+                and accidental_ssn.pii_types_found == ["ssn"],
+            ),
+            (
+                "5d: Masks both email and SSN while preserving int/float/None types",
+                mixed_pii.redaction_count == 2
+                and mixed_pii.pii_types_found == ["email", "ssn"]
+                and mixed_pii.masked_rows[0][0] == 101
+                and mixed_pii.masked_rows[0][1] == 500.0
+                and mixed_pii.masked_rows[0][2] is None
+                and mixed_pii.masked_rows[0][3]
+                == "Contact m***@example.com or ***-**-****",
+            ),
+            (
+                "5d: Leaves clean non-PII rows completely unchanged (0 redactions)",
+                clean_rows.masked_rows == [("completed", 5, 2900.0)]
+                and clean_rows.redaction_count == 0
+                and clean_rows.pii_types_found == [],
+            ),
+        ]
+    )
+
     print("=== Sample Warnings (5a) ===")
     print(f"Wrong case:     {wrong_case.warnings[0]}")
     print(f"Wrong city:     {wrong_city.warnings[0]}")
@@ -753,7 +865,11 @@ if __name__ == "__main__":
     print("\n=== Sample Faithfulness Flag (5c) ===")
     print(f"Hallucinated number:  {hallucinated_summary.issues[0]}")
 
-    print("\n=== Hallucination Detection Self-Checks (5a + 5b + 5c) ===")
+    print("\n=== Sample Output PII Masking (5d) ===")
+    print(f"Before: {customer_rows[0]}")
+    print(f"After:  {masked_customers.masked_rows[0]}")
+
+    print("\n=== Hallucination Detection Self-Checks (5a + 5b + 5c + 5d) ===")
     passed = 0
     for label, ok in checks:
         if ok:
