@@ -1,13 +1,14 @@
 """
-Chunk 7 (Sub-step 7a): Interactive Web UI Server (zero extra packages!).
+Chunk 7 (Sub-step 7a + Cloud Deploy Prep): Interactive Web UI Server (zero extra packages!).
 
-Uses Python's built-in `http.server` to serve `static/index.html` and 3 JSON API routes:
+Uses Python's built-in `http.server` to serve `static/index.html` and 4 JSON/health routes:
   - GET  /            -> serves the interactive Guardrails & Hallucination dashboard
+  - GET  /health      -> returns {"status": "ok"} for cloud platform health checks
   - GET  /api/schema  -> returns the safe (non-PII) database schema
   - GET  /api/audit   -> returns recent entries from `audit_log.jsonl` (newest first)
   - POST /api/query   -> runs `run_query_pipeline()` and returns the full JSON receipt
 
-Run the app:
+Run locally:
     python app.py
 Run built-in HTTP self-checks (without staying open):
     python app.py --check
@@ -15,13 +16,24 @@ Run built-in HTTP self-checks (without staying open):
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sys
+from urllib.parse import urlparse
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 STATIC_INDEX_PATH = PROJECT_ROOT / "static" / "index.html"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8501
+MAX_REQUEST_BODY_BYTES = 16_384
+
+# Allowlist of trusted LLM API hosts (prevents SSRF attacks when deployed publicly)
+ALLOWED_LLM_HOSTS: set[str] = {
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "api.groq.com",
+    "openrouter.ai",
+}
 
 from src.db import DB_PATH, get_schema, init_sample_db
 from src.pipeline import (
@@ -44,27 +56,56 @@ def ensure_database_ready(db_path: Path = DB_PATH) -> Path:
     return db_path
 
 
+def resolve_bind_address() -> tuple[str, int]:
+    """Bind 0.0.0.0:$PORT in cloud environments (Render/Railway), or 127.0.0.1:8501 locally."""
+    port_env = os.getenv("PORT", "").strip()
+    if port_env:
+        return os.getenv("HOST", "0.0.0.0"), int(port_env)
+    return os.getenv("HOST", DEFAULT_HOST), DEFAULT_PORT
+
+
+def validate_llm_base_url(raw_url: str) -> str:
+    """
+    Normalize and allowlist `base_url` to block SSRF attacks when deployed publicly.
+    Allows HTTPS to trusted LLM hosts (and localhost Ollama only when running locally).
+    """
+    cleaned = raw_url.strip() or "https://api.openai.com/v1/chat/completions"
+    if not cleaned.rstrip("/").endswith("/chat/completions"):
+        cleaned = cleaned.rstrip("/") + "/chat/completions"
+
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    is_local_dev = not os.getenv("PORT", "").strip()
+
+    if parsed.scheme == "https" and host in ALLOWED_LLM_HOSTS:
+        return cleaned
+
+    if is_local_dev and parsed.scheme == "http" and host in {"localhost", "127.0.0.1"}:
+        return cleaned
+
+    raise ValueError(
+        f"Blocked untrusted LLM base URL host '{host or cleaned}'. "
+        f"Allowed HTTPS hosts: {sorted(ALLOWED_LLM_HOSTS)}."
+    )
+
+
 def build_provider_for_request(
     demo_mode: str = "normal",
     live_llm: dict[str, str] | None = None,
 ) -> tuple[object | None, str | None]:
     """
     Pick which LLM provider (and optional summary_override) to use for a UI request.
-    - If `live_llm` has an api_key, uses OpenAICompatibleProvider.
+    - If `live_llm` has an api_key, uses OpenAICompatibleProvider (with SSRF allowlist).
     - Otherwise uses MockLLMProvider (normal or one of our built-in demo traps).
     """
     if isinstance(live_llm, dict) and live_llm.get("api_key", "").strip():
-        raw_url = (
-            live_llm.get("base_url", "https://api.openai.com/v1/chat/completions").strip()
-            or "https://api.openai.com/v1/chat/completions"
+        safe_url = validate_llm_base_url(
+            live_llm.get("base_url", "https://api.openai.com/v1/chat/completions")
         )
-        if not raw_url.rstrip("/").endswith("/chat/completions"):
-            raw_url = raw_url.rstrip("/") + "/chat/completions"
-
         provider = OpenAICompatibleProvider(
             api_key=live_llm["api_key"].strip(),
             model=live_llm.get("model", "gpt-4o-mini").strip() or "gpt-4o-mini",
-            base_url=raw_url,
+            base_url=safe_url,
         )
         return provider, None
 
@@ -212,6 +253,10 @@ def make_handler(
                 self._send_html(200, STATIC_INDEX_PATH.read_bytes())
                 return
 
+            if route == "/health":
+                self._send_json(200, {"status": "ok"})
+                return
+
             if route == "/api/schema":
                 safe_schema = filter_schema_for_prompt(get_schema(db_path))
                 self._send_json(
@@ -236,7 +281,16 @@ def make_handler(
                 self._send_json(404, {"error": f"Unknown route: {route}"})
                 return
 
-            content_length = int(self.headers.get("Content-Length", "0"))
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header."})
+                return
+
+            if content_length < 0 or content_length > MAX_REQUEST_BODY_BYTES:
+                self._send_json(413, {"error": "Request body too large."})
+                return
+
             raw_body = self.rfile.read(content_length)
             try:
                 body = json.loads(raw_body.decode("utf-8"))
@@ -279,6 +333,7 @@ def run_self_checks() -> None:
     import gc
     import tempfile
     import threading
+    import urllib.error
     import urllib.request
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -296,10 +351,14 @@ def run_self_checks() -> None:
 
         base = f"http://{DEFAULT_HOST}:{port}"
         try:
-            # 1. GET /
+            # 1. GET / and GET /health
             with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
                 html_text = resp.read().decode("utf-8")
                 html_status = resp.status
+
+            with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+                health_data = json.loads(resp.read().decode("utf-8"))
+                health_status = resp.status
 
             # 2. GET /api/schema
             with urllib.request.urlopen(f"{base}/api/schema", timeout=5) as resp:
@@ -326,7 +385,22 @@ def run_self_checks() -> None:
                 {"question": "Show all customers", "demo_mode": "self_heal", "user_id": "ui_tester"}
             )
 
-            # 4. GET /api/audit
+            # 4. SSRF protection check on untrusted live_llm base_url
+            ssrf_status = 0
+            try:
+                post_query(
+                    {
+                        "question": "Show all orders",
+                        "live_llm": {
+                            "api_key": "fake-key",
+                            "base_url": "http://169.254.169.254/latest/meta-data/",
+                        },
+                    }
+                )
+            except urllib.error.HTTPError as err:
+                ssrf_status = err.code
+
+            # 5. GET /api/audit
             with urllib.request.urlopen(f"{base}/api/audit", timeout=5) as resp:
                 audit_data = json.loads(resp.read().decode("utf-8"))
         finally:
@@ -368,6 +442,14 @@ def run_self_checks() -> None:
             and healed["rows"][0][2] == "a***@example.com",
         ),
         (
+            "GET /health returns HTTP 200 {'status': 'ok'} for cloud probes",
+            health_status == 200 and health_data.get("status") == "ok",
+        ),
+        (
+            "POST /api/query blocks untrusted SSRF base_url with HTTP 400",
+            ssrf_status == 400,
+        ),
+        (
             "GET /api/audit returns all 3 logged requests newest-first",
             len(audit_data["entries"]) == 3
             and audit_data["entries"][0]["attempts"] == 2
@@ -388,13 +470,18 @@ def run_self_checks() -> None:
     assert passed == len(checks), "Some web UI checks failed!"
 
 
-def start_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
-    """Ensure the sample DB exists and start the local web server."""
+def start_server(host: str | None = None, port: int | None = None) -> None:
+    """Ensure the sample DB exists and start the web server."""
+    default_host, default_port = resolve_bind_address()
+    bind_host = host if host is not None else default_host
+    bind_port = port if port is not None else default_port
+
     db_path = ensure_database_ready()
     server = ThreadingHTTPServer(
-        (host, port), make_handler(db_path=db_path, audit_log_path=DEFAULT_AUDIT_LOG_PATH)
+        (bind_host, bind_port),
+        make_handler(db_path=db_path, audit_log_path=DEFAULT_AUDIT_LOG_PATH),
     )
-    print(f"Text-to-SQL Guardrails UI running at http://{host}:{port}")
+    print(f"Text-to-SQL Guardrails UI running at http://{bind_host}:{bind_port}")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()

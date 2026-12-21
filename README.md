@@ -114,3 +114,14 @@ Open **http://127.0.0.1:8501** in your browser.
 python -m unittest discover -s tests -v
 python app.py --check
 ```
+
+---
+
+## Free Cloud Deployment (Render)
+
+This repo includes [render.yaml](render.yaml) and [Procfile](Procfile) with automatic `0.0.0.0:$PORT` binding, a `/health` probe, and SSRF host allowlisting for public deployments:
+
+1. Sign in at https://render.com with your GitHub account.
+2. Click **New + → Blueprint** (or **Web Service**) and select `kalkidang21/text-to-sql-guardrails`.
+3. Confirm the **Free** plan (`buildCommand: pip install -r requirements.txt`, `startCommand: python app.py`) and click **Deploy**.
+4. Open your public `https://<your-service>.onrender.com` link!
