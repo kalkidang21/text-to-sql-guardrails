@@ -1,5 +1,5 @@
 """
-Chunk 5 (Sub-steps 5a & 5b): Hallucination Detection.
+Chunk 5 (Sub-steps 5a, 5b & 5c): Hallucination Detection.
 
 - 5a (Result Sanity Checks): catches misleading post-execution results such as
   empty/[(None,)] filter typos ('Completed', 'Bangalore', 'paid') and row-cap truncation.
@@ -7,6 +7,8 @@ Chunk 5 (Sub-steps 5a & 5b): Hallucination Detection.
   errors but answers the wrong question (e.g. computing 'revenue' without filtering
   status = 'completed', missing COUNT/SUM/AVG, or missing GROUP BY). Supports both
   fast offline rule checks and an optional LLM-as-a-Judge via BaseLLMProvider.
+- 5c (Answer Faithfulness Check): verifies every number cited in a natural-language
+  summary actually matches a real value (or row count) in the executed SQL result rows.
 """
 
 from dataclasses import dataclass, field
@@ -41,6 +43,9 @@ JUDGE_JSON_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+
+# Sub-step 5c: Extracts numbers like 5, -50.5, 2,900, 1,00,000 (skipping words like Q3/col1)
+NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:,\d+)*(?:\.\d+)?")
 
 
 @dataclass
@@ -450,6 +455,91 @@ def verify_semantic_alignment(
     )
 
 
+@dataclass
+class FaithfulnessCheckResult:
+    """Sub-step 5c: Box holding whether numbers in an English answer match the SQL rows."""
+
+    faithful: bool
+    claimed_numbers: list[str] = field(default_factory=list)
+    ungrounded_numbers: list[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+
+
+def _extract_numbers(text: str) -> list[tuple[str, float]]:
+    """
+    Find every numeric token in `text` and return [(raw_token, float_value), ...].
+    Example: "Revenue was $2,900 from 5 orders." -> [("2,900", 2900.0), ("5", 5.0)]
+    """
+    found: list[tuple[str, float]] = []
+    for token in NUMBER_RE.findall(text):
+        cleaned = token.replace(",", "")
+        try:
+            found.append((token, float(cleaned)))
+        except ValueError:
+            continue
+    return found
+
+
+def _collect_grounded_numbers(rows: list[tuple]) -> list[float]:
+    """
+    Collect every real number present in `rows` (plus the total row count `len(rows)`
+    so saying "Found 2 customers" or "0 rows" is treated as faithful).
+    """
+    grounded: list[float] = [float(len(rows))]
+
+    for row in rows:
+        for cell in row:
+            if isinstance(cell, (int, float)) and not isinstance(cell, bool):
+                grounded.append(float(cell))
+            elif isinstance(cell, str):
+                for _, num_val in _extract_numbers(cell):
+                    grounded.append(num_val)
+
+    return grounded
+
+
+def check_answer_faithfulness(
+    answer_text: str,
+    rows: list[tuple],
+    tolerance: float = 0.01,
+) -> FaithfulnessCheckResult:
+    """
+    Sub-step 5c: Verify that every number mentioned in `answer_text` appears in `rows`
+    (within `tolerance` for normal rounding like 580.333 -> 580.33).
+    """
+    claimed = _extract_numbers(answer_text)
+    if not claimed:
+        return FaithfulnessCheckResult(faithful=True)
+
+    grounded = _collect_grounded_numbers(rows)
+    claimed_tokens: list[str] = []
+    ungrounded_tokens: list[str] = []
+    issues: list[str] = []
+
+    for raw_token, claimed_val in claimed:
+        claimed_tokens.append(raw_token)
+
+        matched = False
+        for real_val in grounded:
+            if abs(claimed_val - real_val) <= tolerance:
+                matched = True
+                break
+
+        if not matched:
+            ungrounded_tokens.append(raw_token)
+            issues.append(
+                f"Number '{raw_token}' in the summary does not match any value "
+                "in the SQL result rows."
+            )
+
+    return FaithfulnessCheckResult(
+        faithful=len(issues) == 0,
+        claimed_numbers=claimed_tokens,
+        ungrounded_numbers=ungrounded_tokens,
+        issues=issues,
+    )
+
+
 if __name__ == "__main__":
     import sys
 
@@ -596,6 +686,61 @@ if __name__ == "__main__":
         ]
     )
 
+    # --- 5c: Answer faithfulness self-checks ---
+    rev_rows = [("completed", 5, 2900.0)]
+    faithful_summary = check_answer_faithfulness(
+        "There were 5 completed orders totaling $2,900.", rev_rows
+    )
+    hallucinated_summary = check_answer_faithfulness(
+        "There were 5 completed orders totaling $3,500.", rev_rows
+    )
+    rounded_summary = check_answer_faithfulness(
+        "Average order amount was $580.33.", [(580.333333,)]
+    )
+    row_count_summary = check_answer_faithfulness(
+        "Found 2 customers in Mumbai: Aarav Sharma and Sofia Gomez.",
+        [("Aarav Sharma", "Mumbai"), ("Sofia Gomez", "Mumbai")],
+    )
+    fabricated_on_empty = check_answer_faithfulness(
+        "Total revenue was $2,900.", []
+    )
+    honest_empty_summary = check_answer_faithfulness(
+        "No matching orders found (0 rows).", []
+    )
+
+    checks.extend(
+        [
+            (
+                "5c: Faithful summary ($2,900 and 5 orders) passes",
+                faithful_summary.faithful
+                and faithful_summary.claimed_numbers == ["5", "2,900"]
+                and len(faithful_summary.ungrounded_numbers) == 0,
+            ),
+            (
+                "5c: Hallucinated number ($3,500 vs real 2900.0) is caught",
+                not hallucinated_summary.faithful
+                and hallucinated_summary.ungrounded_numbers == ["3,500"],
+            ),
+            (
+                "5c: Rounded decimal ($580.33 vs 580.333333) passes within tolerance",
+                rounded_summary.faithful,
+            ),
+            (
+                "5c: Row count ('Found 2 customers') passes on text-only rows",
+                row_count_summary.faithful,
+            ),
+            (
+                "5c: Fabricated number on empty result [] is caught",
+                not fabricated_on_empty.faithful
+                and fabricated_on_empty.ungrounded_numbers == ["2,900"],
+            ),
+            (
+                "5c: Honest empty-result summary ('0 rows') passes",
+                honest_empty_summary.faithful,
+            ),
+        ]
+    )
+
     print("=== Sample Warnings (5a) ===")
     print(f"Wrong case:     {wrong_case.warnings[0]}")
     print(f"Wrong city:     {wrong_city.warnings[0]}")
@@ -605,7 +750,10 @@ if __name__ == "__main__":
     print(f"Silent wrong revenue: {bad_revenue.issues[0]} (confidence={bad_revenue.confidence})")
     print(f"LLM judge catch:      {judge_catches_city_swap.issues[0]} (confidence={judge_catches_city_swap.confidence})")
 
-    print("\n=== Hallucination Detection Self-Checks (5a + 5b) ===")
+    print("\n=== Sample Faithfulness Flag (5c) ===")
+    print(f"Hallucinated number:  {hallucinated_summary.issues[0]}")
+
+    print("\n=== Hallucination Detection Self-Checks (5a + 5b + 5c) ===")
     passed = 0
     for label, ok in checks:
         if ok:
