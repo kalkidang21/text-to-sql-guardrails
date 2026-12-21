@@ -20,7 +20,8 @@ def init_sample_db(db_path: Path = DB_PATH) -> Path:
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Connect in normal read/write mode ONLY during setup
-    with sqlite3.connect(db_path) as conn:
+    conn = sqlite3.connect(db_path)
+    try:
         cursor = conn.cursor()
 
         # Start fresh if re-running setup
@@ -89,6 +90,8 @@ def init_sample_db(db_path: Path = DB_PATH) -> Path:
         cursor.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?)", orders)
         cursor.executemany("INSERT INTO employees VALUES (?, ?, ?, ?, ?)", employees)
         conn.commit()
+    finally:
+        conn.close()
 
     return db_path
 
@@ -101,7 +104,8 @@ def get_schema(db_path: Path = DB_PATH) -> dict[str, list[str]]:
     readonly_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
     schema: dict[str, list[str]] = {}
 
-    with sqlite3.connect(readonly_uri, uri=True) as conn:
+    conn = sqlite3.connect(readonly_uri, uri=True)
+    try:
         cursor = conn.cursor()
         cursor.execute(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
@@ -112,6 +116,8 @@ def get_schema(db_path: Path = DB_PATH) -> dict[str, list[str]]:
             cursor.execute(f"PRAGMA table_info({table});")
             columns = [row[1] for row in cursor.fetchall()]
             schema[table] = columns
+    finally:
+        conn.close()
 
     return schema
 
@@ -125,11 +131,14 @@ def execute_readonly_query(
     """
     readonly_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
 
-    with sqlite3.connect(readonly_uri, uri=True, timeout=5.0) as conn:
+    conn = sqlite3.connect(readonly_uri, uri=True, timeout=5.0)
+    try:
         cursor = conn.cursor()
         cursor.execute(sql)
         columns = [desc[0] for desc in cursor.description] if cursor.description else []
         rows = cursor.fetchall()
+    finally:
+        conn.close()
 
     return columns, rows
 

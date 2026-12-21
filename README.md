@@ -69,14 +69,48 @@ We are building and committing this project in small, understandable sub-steps:
 
 ### Chunk 7 — Interactive Web UI & Adversarial Test Suite
 - [x] **7a:** Build interactive web UI (`app.py`) displaying live green/red badges for every guardrail checkpoint, SQL, assumptions, results, and audit trail
-- [ ] **7b:** Add automated adversarial test suite (`tests/`) covering SQL injection, prompt injection, PII leaks, fake columns, and silent wrong-math traps
+- [x] **7b:** Add automated adversarial test suite (`tests/`) covering SQL injection, prompt injection, PII leaks, fake columns, and silent wrong-math traps
 
 ---
 
-## Quick Start (Current Progress)
+## Project Structure
 
-Create the sample company database and run the read-only safety demo:
+```text
+text-to-sql-guardrails/
+├── app.py                     # Zero-dependency web UI server (http://127.0.0.1:8501)
+├── static/
+│   └── index.html             # Compliance dashboard (9 one-click demos + live Audit Log)
+├── src/
+│   ├── db.py                  # Sample SQLite company DB, schema inspector & read-only (?mode=ro) runner
+│   ├── input_guard.py         # Checkpoint 1: length, prompt-injection/jailbreak & off-topic filters
+│   ├── sql_guard.py           # Checkpoint 2: sqlglot AST parser, SELECT-only, schema check, PII blocker & LIMIT
+│   ├── sql_generator.py       # Grounded prompt + glossary, uniform LLM adapter (Mock + OpenAI-compatible) & 1-retry loop
+│   ├── hallucination.py       # Checkpoint 3: sanity checks, semantic verifier, faithfulness check & PII output masking
+│   └── pipeline.py            # End-to-end orchestrator + append-only compliance audit log (audit_log.jsonl)
+├── tests/
+│   └── test_adversarial.py    # 22 automated adversarial & compliance tests (Python unittest)
+└── requirements.txt           # Only 1 dependency: sqlglot>=25.0.0
+```
 
+---
+
+## Quick Start
+
+### 1. Install the single dependency
 ```bash
-python src/db.py
+pip install -r requirements.txt
+```
+
+### 2. Launch the Interactive Web UI
+```bash
+python app.py
+```
+Open **http://127.0.0.1:8501** in your browser.
+- **Offline Mock Mode (default):** leave the optional LLM fields blank and click the 9 built-in demo buttons (happy path, email masking, prompt injection, off-topic, PII salary attack, fake-column self-heal, city typo suggestion, silent wrong-math revenue, and hallucinated summary).
+- **Live LLM Mode:** expand **"Connect a Live LLM API"** and enter any OpenAI-compatible API key, model, and base URL (works with Gemini's OpenAI endpoint, OpenAI, Groq, or local Ollama).
+
+### 3. Run the Automated Adversarial Test Suite
+```bash
+python -m unittest discover -s tests -v
+python app.py --check
 ```
