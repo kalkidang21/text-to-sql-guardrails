@@ -64,7 +64,7 @@ We are building and committing this project in small, understandable sub-steps:
 - [x] **5d:** Output PII masking (redact accidental emails/SSNs in returned cells)
 
 ### Chunk 6 — Full Pipeline & Compliance Audit Log (`src/pipeline.py`)
-- [ ] **6a:** Connect all checkpoints end-to-end into one clean pipeline function
+- [x] **6a:** Connect all checkpoints end-to-end into one clean pipeline function
 - [ ] **6b:** Add append-only compliance audit log (`audit_log.jsonl`) recording every request, SQL, check outcome, and verdict
 
 ### Chunk 7 — Interactive Web UI & Adversarial Test Suite
